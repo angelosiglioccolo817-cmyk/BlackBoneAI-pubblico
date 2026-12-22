@@ -1,0 +1,26 @@
+# Librerie dell'app (PyTorch e Demucs li installa l'installer a parte, con le versioni giuste)
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+python-multipart==0.0.9
+pydantic==2.9.2
+numpy==1.26.4
+scipy==1.13.1
+soundfile==0.12.1
+librosa==0.10.2.post1
+pydub==0.25.1
+pyloudnorm==0.1.1
+tqdm==4.66.5
+requests==2.32.3
+edge-tts>=7.0.0   # scheda Assistant: voce neurale online (TTS)
+yt-dlp>=2024.08.06   # scheda Music: scarica e converte le canzoni dai link
+faiss-cpu==1.8.0.post1
+praat-parselmouth==0.4.3
+transformers==4.46.3
+pywebview==5.3.2
+# richieste da Demucs (installato senza dipendenze)
+einops
+julius
+lameenc
+openunmix
+pyyaml
+dora-search

@@ -1,0 +1,40 @@
+﻿# --- Core ---
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+python-multipart==0.0.9
+pydantic==2.9.2
+
+# --- Audio I/O / processing ---
+soundfile==0.12.1
+librosa==0.10.2.post1
+pydub==0.25.1
+pyloudnorm==0.1.1
+ffmpeg-python==0.2.0
+
+# --- Separazione (Demucs) ---
+demucs==4.0.1
+
+# --- Deep learning (installa torch con CUDA a parte, vedi README) ---
+torch==2.6.0
+torchaudio==2.6.0
+
+# --- RVC core (feature extraction, HuBERT, RMVPE, inference) ---
+fairseq==0.12.2
+faiss-cpu==1.7.4
+onnxruntime==1.23.2     # runtime per il modello di rimozione del riverbero (MDX23C in ONNX)
+praat-parselmouth==0.4.3
+torchcrepe==0.0.23
+
+# --- Seed-VC (zero-shot voice conversion) ---
+# va clonato separatamente da github, vedi README (non Ã¨ su pypi in forma stabile)
+
+# --- Desktop (nessun browser) ---
+pywebview==5.3.2   # usa WebView2, giÃ  integrato in Windows 10/11 â€” nessun download extra
+
+# --- Utility ---
+numpy==1.26.4
+scipy==1.13.1
+tqdm==4.66.5
+requests==2.32.3
+yt-dlp>=2024.08.06   # scheda Music: scarica e converte le canzoni dai link
+psutil==7.2.2             # pagina "Stato sistema": CPU, RAM, disco, GPU (con fallback ctypes)

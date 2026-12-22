@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "convert_gpu": "0",
+  "separate_gpu": "0",
+  "split_convert": true,
+  "song_both": true
+}

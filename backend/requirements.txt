@@ -1,0 +1,5 @@
+psutil
+torch
+nvidia-smi
+pycuda
+directml

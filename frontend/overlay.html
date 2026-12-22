@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BlackBone AI - Overlay video</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; font-family: system-ui, sans-serif; }
+  #widget { position: fixed; pointer-events: none; z-index: 2; }
+  #bgv {
+    position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0;
+    object-fit: cover; background: #000; display: none;
+  }
+  body.fitcontain #bgv { object-fit: contain; }
+  body.dragging #bgv { outline: 4px dashed #fff; outline-offset: -12px; }
+  #widget canvas { display: block; }
+  #ui {
+    position: fixed; left: 14px; bottom: 14px; z-index: 10;
+    display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+    background: rgba(12,12,18,.72); color: #f4f0fa; border: 1px solid rgba(255,255,255,.18);
+    border-radius: 14px; padding: 8px 10px; font-size: 13px; backdrop-filter: blur(6px);
+    transition: opacity .4s;
+  }
+  #ui.hide { opacity: 0; pointer-events: none; }
+  #ui b { font-size: 13px; margin-right: 2px; }
+  #ui button, #ui .vbtn {
+    background: rgba(255,255,255,.08); color: #f4f0fa; border: 1px solid rgba(255,255,255,.22);
+    border-radius: 99px; padding: 6px 12px; font-size: 12.5px; cursor: pointer;
+  }
+  #ui button.on { background: #f4f0fa; color: #14141c; border-color: #f4f0fa; font-weight: 650; }
+  #ui .hint { color: #b9b3c9; font-size: 12px; }
+  #status { flex-basis: 100%; color: #ffd9a0; font-size: 12.5px; display: none; }
+  #status.show { display: block; }
+  body.bgdark { background: #101014; }
+  body.bgdark::before {
+    content: ""; position: fixed; inset: 0;
+    background: repeating-conic-gradient(#1a1a20 0% 25%, #23232c 0% 50%) 0 0 / 28px 28px; opacity: .55;
+  }
+</style>
+</head>
+<body>
+<video id="bgv" playsinline loop></video>
+<div id="widget"><canvas id="cv"></canvas></div>
+<div id="ui">
+  <b>BlackBone Overlay</b>
+  <button data-src="mic" type="button">Microfono</button>
+  <button data-src="sys" type="button">Audio di sistema</button>
+  <button data-src="video" type="button">Video</button>
+  <button data-src="demo" type="button">Demo</button>
+  <label class="vbtn" for="vfile" title="Mette un video sotto il logo e fa reagire l'anello alla musica del video">Video sotto il logo…</label>
+  <input id="vfile" type="file" accept="video/*,.mp4,.mkv,.webm,.mov,.avi,.m4v,.ts,.wmv,.mpg" hidden>
+  <button id="vplay" type="button" style="display:none">Pausa video</button>
+  <button id="vremove" type="button" style="display:none">Togli video</button>
+  <button id="vrender" type="button" style="display:none">Scarica il risultato finale</button>
+  <a id="dlLink" class="vbtn" href="#" download="blackbone-overlay.webm" style="display:none">Scarica il risultato</a>
+  <button data-size="-1" type="button" title="Più piccolo">−</button>
+  <button data-size="1" type="button" title="Più grande">+</button>
+  <button id="bgToggle" type="button" title="Sfondo scuro solo per l'anteprima in questa finestra (in OBS resta trasparente)">Sfondo anteprima</button>
+  <span id="status"></span>
+  <span class="hint">In OBS: sorgente Browser con indirizzo …/overlay?ui=0&amp;src=demo — in OBS il microfono è bloccato, quindi per reagire alla voce vera apri questa pagina nel browser e cattura quella finestra. Con il pulsante «Video sotto il logo» metti un video sotto il cerchio: l'anello reagisce alla musica del video. Con «Scarica il risultato finale» il server crea il video col logo dentro e lo scarichi, senza registrare niente. Muovi il mouse per far riapparire i comandi.</span>
+</div>
+<script>
+(function () {
+  const q = new URLSearchParams(location.search);
+  const widget = document.getElementById('widget');
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const ui = document.getElementById('ui');
+
+  let S = Math.max(80, Math.min(420, parseInt(q.get('size') || '180', 10) || 180)); // diametro widget (px)
+  const COLOR = q.get('color') === 'black' ? '20,20,28' : '255,255,255';
+  const rgba = (a) => 'rgba(' + COLOR + ',' + a + ')';
+  const POS = q.get('pos') || 'br';
+  const margins = { br: ['auto', '24px', '24px', 'auto'], bl: ['auto', 'auto', '24px', '24px'],
+                    tr: ['24px', '24px', 'auto', 'auto'], tl: ['24px', 'auto', 'auto', '24px'] }[POS] || ['auto', '24px', '24px', 'auto'];
+  widget.style.top = margins[0]; widget.style.right = margins[1];
+  widget.style.bottom = margins[2]; widget.style.left = margins[3];
+
+  const N = 56;                       // barre dell'anello
+  const LOGO_H = [11, 19, 27, 33, 23, 16, 9]; // barre del logo BlackBone (come nell'app)
+  const levels = new Float32Array(N); // valori correnti (con smorzamento)
+  const targets = new Float32Array(N);
+  let actx = null, analyser = null, stream = null, freq = null, mode = 'idle'; // idle | mic | sys | demo
+  let lastT = performance.now();
+
+  function fit() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    cv.width = Math.round(S * dpr); cv.height = Math.round(S * dpr);
+    cv.style.width = S + 'px'; cv.style.height = S + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  fit();
+
+  function roundRect(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function levelsFromAnalyser() {
+    if (!analyser || !freq) return false;
+    analyser.getByteFrequencyData(freq);
+    const bins = freq.length;
+    for (let i = 0; i < N; i++) {
+      const p = i / N;
+      const idx = Math.min(bins - 1, Math.floor(Math.pow(p, 1.5) * bins * 0.72));
+      targets[i] = Math.pow(freq[idx] / 255, 1.35);
+    }
+    return true;
+  }
+
+  function levelsDemo(t, energy) {
+    for (let i = 0; i < N; i++) {
+      const a = Math.abs(Math.sin(t * 0.0016 + i * 0.55) * Math.sin(t * 0.0009 + i * 0.13));
+      const b = Math.abs(Math.sin(t * 0.004 + i * 1.7));
+      targets[i] = Math.min(1, (0.15 + 0.55 * a + 0.4 * b) * energy);
+    }
+  }
+
+  function rr(g, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    g.beginPath(); g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r);
+    g.closePath();
+  }
+
+  // disegna anello+cerchio+logo su un contesto (schermo o canvas di registrazione)
+  function paintWidget(g, size, cx, cy) {
+    const baseR = size * 0.345, maxLen = size * 0.115;
+    // anello di barre reattive (SOLO contorni bianchi/neri: il video resta visibile)
+    // alone scuro dietro i tratti: su sfondi chiari il bianco si vedrebbe sparire
+    g.lineCap = 'round';
+    g.shadowColor = (COLOR === '20,20,28') ? 'rgba(255,255,255,.45)' : 'rgba(0,0,0,.55)';
+    g.shadowBlur = Math.max(3, size * 0.02);
+    for (let i = 0; i < N; i++) {
+      const ang = (i / N) * Math.PI * 2 - Math.PI / 2;
+      const len = 2 + levels[i] * maxLen;
+      const r0 = baseR + 7, r1 = r0 + len;
+      g.strokeStyle = rgba(0.35 + 0.6 * levels[i]);
+      g.lineWidth = Math.max(2, size * 0.012);
+      g.beginPath();
+      g.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0);
+      g.lineTo(cx + Math.cos(ang) * r1, cy + Math.sin(ang) * r1);
+      g.stroke();
+    }
+    // cerchio del logo (solo bordo, trasparente dentro)
+    g.strokeStyle = rgba(0.92);
+    g.lineWidth = Math.max(1.5, size * 0.008);
+    g.beginPath(); g.arc(cx, cy, baseR, 0, Math.PI * 2); g.stroke();
+    // logo BlackBone: le 7 barre dell'equalizzatore, che si muovono con la musica
+    const boxW = size * 0.40, boxH = size * 0.27;
+    const x0 = cx - boxW / 2, yMid = cy;
+    const slot = boxW / 7, barW = slot * 0.58;
+    g.fillStyle = rgba(0.95);
+    for (let i = 0; i < 7; i++) {
+      const lvl = mode === 'idle' ? 0 : levels[Math.floor(i * N / 7)];
+      const base = LOGO_H[i] / 33;
+      const h = boxH * Math.min(1, base * (mode === 'idle' ? 1 : (0.55 + 0.85 * lvl)));
+      const x = x0 + i * slot + (slot - barW) / 2;
+      rr(g, x, yMid - h / 2, barW, h, barW / 2); g.fill();
+    }
+    g.shadowBlur = 0;
+  }
+
+  function draw(now) {
+    const dt = Math.min(50, now - lastT); lastT = now;
+    const t = now;
+    if (mode === 'demo') levelsDemo(t, 1);
+    else if (mode === 'idle') levelsDemo(t, 0.16);
+    else if (!levelsFromAnalyser()) levelsDemo(t, 0.16);
+    const k = 1 - Math.exp(-dt / 70); // smorzamento morbido (attacco rapido, rilascio dolce)
+    for (let i = 0; i < N; i++) levels[i] += (targets[i] - levels[i]) * (targets[i] > levels[i] ? Math.min(1, k * 1.6) : k * 0.55);
+
+    ctx.clearRect(0, 0, S, S);
+    paintWidget(ctx, S, S / 2, S / 2);
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+
+  // ---------- sorgenti audio ----------
+  const statusEl = document.getElementById('status');
+  function setStatus(msg) {
+    statusEl.textContent = msg || '';
+    statusEl.classList.toggle('show', !!msg);
+    if (msg) ui.classList.remove('hide');
+  }
+  function setMode(m) {
+    mode = m;
+    document.querySelectorAll('#ui [data-src]').forEach(b => b.classList.toggle('on', b.dataset.src === m));
+  }
+  function stopStream() {
+    if (stream) stream.getTracks().forEach(tr => tr.stop());
+    stream = null; analyser = null; freq = null;
+  }
+  function hookStream(st) {
+    stopStream();
+    stream = st;
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const src = actx.createMediaStreamSource(st);
+    analyser = actx.createAnalyser();
+    analyser.fftSize = 256; analyser.smoothingTimeConstant = 0.82;
+    freq = new Uint8Array(analyser.frequencyBinCount);
+    src.connect(analyser); // niente altoparlanti: solo ascolto
+  }
+  async function startSource(kind) {
+    try {
+      if (kind === 'video') { useVideo(); return; }
+      if (kind === 'demo') { stopStream(); setMode('demo'); setStatus('Modalità demo: anello a ritmo finto (utile in OBS).'); return; }
+      if (kind === 'mic') {
+        hookStream(await navigator.mediaDevices.getUserMedia({ audio: true }));
+      } else {
+        const st = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false } });
+        st.getVideoTracks().forEach(tr => tr.stop()); // ci serve solo l'audio
+        hookStream(st);
+      }
+      setMode(kind);
+      setStatus(kind === 'mic' ? 'Sorgente: microfono. Canta o parla vicino al microfono.' : 'Sorgente: audio di sistema.');
+    } catch (e) {
+      setMode('idle');
+      ui.classList.remove('hide');
+      const nome = (e && e.name) || 'errore';
+      setStatus('Audio non disponibile (' + nome + '). Se sei in OBS: il Browser di OBS blocca microfono e audio di sistema — usa Demo, oppure apri questa pagina nel browser e cattura quella finestra in OBS.');
+    }
+  }
+  // ---------- video sotto al logo: l'anello reagisce alla MUSICA DEL VIDEO ----------
+  const bgv = document.getElementById('bgv');
+  const vfile = document.getElementById('vfile');
+  const vplay = document.getElementById('vplay');
+  let vsrcNode = null, vgain = null, savedVideoUrl = '';
+  // primo frame visibile anche prima del play (niente schermo nero)
+  bgv.addEventListener('loadeddata', () => { if (bgv.paused && bgv.currentTime < 0.05) { try { bgv.currentTime = 0.05; } catch (e) {} } });
+  if (q.get('fit') === 'contain') document.body.classList.add('fitcontain');
+  if (q.get('loop') === '0') bgv.removeAttribute('loop');
+
+  function ensureCtx() {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    return actx;
+  }
+  function hookVideoAnalyser() {
+    ensureCtx();
+    if (!vsrcNode) {
+      // una sola MediaElementSource per elemento: da li' l'audio va all'analyser E alle casse
+      vsrcNode = actx.createMediaElementSource(bgv);
+      vgain = actx.createGain();
+      vgain.gain.value = q.get('mute') === '1' ? 0 : 1;
+      vsrcNode.connect(vgain); vgain.connect(actx.destination);
+    }
+    analyser = actx.createAnalyser();
+    analyser.fftSize = 256; analyser.smoothingTimeConstant = 0.82;
+    freq = new Uint8Array(analyser.frequencyBinCount);
+    vsrcNode.connect(analyser); // parallela: anche a volume zero l'analyser sente tutto
+  }
+  function paintVPlay() {
+    vplay.textContent = bgv.paused ? 'Play video' : 'Pausa video';
+    refreshVideoUI();
+  }
+  function useVideo() {
+    if (!bgv.src) { vfile.click(); return; }
+    try { hookVideoAnalyser(); } catch (e) { setStatus('Audio del video non disponibile in questo browser: il video si vede ma l\'anello non reagisce.'); }
+    setMode('video');
+    bgv.play().then(() => { paintVPlay(); setStatus('Sorgente: musica del video sotto il logo.'); })
+      .catch(() => setStatus('Video caricato: premi «Play video» per farlo partire (il browser blocca l\'avvio automatico con audio).'));
+    paintVPlay();
+  }
+  function setVideo(url, statusMsg) {
+    savedVideoUrl = url;
+    const cross = /^https?:\/\//i.test(url) && !url.startsWith(location.origin);
+    bgv.crossOrigin = cross ? 'anonymous' : '';
+    bgv.src = url;
+    bgv.style.display = 'block';
+    refreshVideoUI();
+    vplay.style.display = '';
+    bgv.onplay = () => { paintVPlay(); if (mode !== 'video') setMode('video'); };
+    bgv.onpause = paintVPlay;
+    bgv.onerror = () => {
+      if ((savedVideoUrl || '').startsWith('blob:')) setStatus('Il browser non legge questo formato dal file locale: attendo la versione MP4 ricodificata dal server…');
+      else setStatus('Video non caricato: controlla indirizzo o formato (mp4/webm consigliati).');
+    };
+    if (statusMsg) setStatus(statusMsg);
+    useVideo();
+  }
+  // ---------- togli il video + scarica il risultato finale (lo crea il server, niente registrazione) ----------
+  const vremove = document.getElementById('vremove');
+  const vrender = document.getElementById('vrender');
+  const dlLink = document.getElementById('dlLink');
+  let lastVideoFile = null, currentVideoName = '', videoToken = 0;
+  const VID_EXT_RE = /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|3gp|wmv|flv)$/i;
+  const isVidFile = f => !!f && (f.type.startsWith('video/') || VID_EXT_RE.test(f.name || ''));
+  function refreshVideoUI() {
+    const has = !!bgv.src;
+    if (vremove) vremove.style.display = has ? '' : 'none';
+    if (vrender) vrender.style.display = has ? '' : 'none';
+  }
+  function removeVideo() {
+    videoToken++; // annulla eventuali upload/swap in corso
+    bgv.pause();
+    bgv.removeAttribute('src');
+    try { bgv.load(); } catch (e) {}
+    bgv.style.display = 'none';
+    savedVideoUrl = '';
+    currentVideoName = '';
+    lastVideoFile = null;
+    if (dlLink) { dlLink.style.display = 'none'; dlLink.removeAttribute('href'); }
+    if (mode === 'video') setMode('idle');
+    paintVPlay(); refreshVideoUI();
+    setStatus('Video tolto: sotto il logo non c\'è più niente. Puoi rimetterlo con «Video sotto il logo».');
+  }
+  function uploadToServer(file) {
+    return new Promise(resolve => {
+      if (location.protocol !== 'http:' && location.protocol !== 'https:') return resolve('');
+      const fd = new FormData(); fd.append('file', file);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', location.origin + '/overlay/video');
+      xhr.upload.onprogress = e => { if (e.lengthComputable) setStatus('Caricamento video… ' + Math.round(e.loaded / e.total * 100) + '% (poi lo ricodifico in MP4)'); };
+      xhr.onload = () => {
+        let d = null; try { d = JSON.parse(xhr.responseText); } catch (e) {}
+        if (xhr.status >= 400) return resolve({ error: (d && d.detail) || ('errore HTTP ' + xhr.status) });
+        resolve(d && d.url ? d : '');
+      };
+      xhr.onerror = () => resolve('');
+      xhr.send(fd);
+      setStatus('Caricamento video… poi il server lo ricodifica in MP4 così il browser lo vede.');
+    });
+  }
+  // sostituisce la sorgente (anteprima locale -> file del server) tenendo
+  // posizione e play/pause: lo stesso elemento, la MediaElementSource resta valida
+  function swapVideoUrl(url) {
+    const t = bgv.currentTime || 0, wasPlaying = !bgv.paused || bgv.readyState < 2; // readyState<2: anteprima locale mai partita (codec) -> riprova col file del server
+    savedVideoUrl = url;
+    bgv.src = url;
+    bgv.addEventListener('loadedmetadata', function seek() {
+      bgv.removeEventListener('loadedmetadata', seek);
+      try { if (t > 0.1) bgv.currentTime = t; } catch (e) {}
+      if (wasPlaying) bgv.play().catch(() => paintVPlay());
+    });
+  }
+  async function uploadVideo(file) {
+    if (!isVidFile(file)) {
+      setStatus('Questo file non sembra un video: scegli un file mp4, webm, mkv, mov o avi.');
+      return;
+    }
+    lastVideoFile = file;
+    currentVideoName = '';
+    const myToken = ++videoToken;
+    // ANTEPRIMA IMMEDIATA dal file locale: il video si vede subito, mentre il
+    // server lo ricodifica in MP4 (per formati che il browser non legge resta
+    // nero fino allo scambio, ma i pulsanti restano e lo scambio avviene da solo)
+    setVideo(URL.createObjectURL(file), 'Video sotto il logo: caricamento sul server e ricodifica in MP4 in corso…');
+    const d = await uploadToServer(file);
+    if (myToken !== videoToken || !bgv.src) return; // nel frattempo tolto o sostituito
+    if (d && d.url) {
+      currentVideoName = d.name || '';
+      swapVideoUrl(location.origin + d.url);
+      setStatus('Video sotto il logo attivo' + (d.transcoded === false ? ' (sul server manca ffmpeg: se non si vede usa un MP4 H.264)' : ' (ricodificato in MP4: si vede ovunque)') +
+        '. In OBS usa: ' + location.origin + '/overlay?ui=0&src=video&video=' + encodeURIComponent(d.url));
+    } else if (location.protocol.startsWith('http')) {
+      setStatus('Video attivo solo in questa finestra (upload sul server non riuscito' + (d && d.error ? ': ' + d.error : '') + '). Per OBS e «Scarica il risultato finale» ricarica il video.');
+    } else {
+      setStatus('Video sotto il logo attivo solo in questa finestra: apri l\'overlay dal server BlackBone per ricodificarlo e scaricare il risultato.');
+    }
+  }
+  async function ensureStoredVideo() {
+    if (currentVideoName) return currentVideoName;
+    const mm = (savedVideoUrl || '').match(/\/overlay\/video\/([^/?#]+)/);
+    if (mm) { currentVideoName = decodeURIComponent(mm[1]); return currentVideoName; }
+    if (lastVideoFile) {
+      setStatus('Carico prima il video sul server…');
+      const d = await uploadToServer(lastVideoFile);
+      if (d && d.name) { currentVideoName = d.name; return currentVideoName; }
+    }
+    setStatus('Prima metti un video con «Video sotto il logo…»: poi posso creare il file finale da scaricare.');
+    return '';
+  }
+  async function renderResult() {
+    const name = await ensureStoredVideo();
+    if (!name) return;
+    if (vrender) vrender.disabled = true;
+    setStatus('Creo il video finale col logo dentro (elaborazione del file, niente registrazione)…');
+    try {
+      const qs = new URLSearchParams({ name, size: String(S), pos: POS, color: COLOR === '20,20,28' ? 'black' : 'white' });
+      const r = await fetch(location.origin + '/overlay/render?' + qs, { method: 'POST' });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.url) throw new Error(d.detail || ('http ' + r.status));
+      if (dlLink) {
+        dlLink.href = location.origin + d.url;
+        dlLink.download = d.name || 'blackbone-overlay.mp4';
+        dlLink.textContent = 'Scarica il risultato finale';
+        dlLink.style.display = '';
+      }
+      setStatus('Risultato pronto: premi «Scarica il risultato finale». Il logo nel file è fermo (niente registrazione in tempo reale).');
+    } catch (e) {
+      setStatus('Creazione del risultato non riuscita: ' + (e.message || e) + '.');
+    }
+    if (vrender) vrender.disabled = false;
+  }
+  if (vremove) vremove.addEventListener('click', removeVideo);
+  if (vrender) vrender.addEventListener('click', renderResult);
+
+  if (vplay) vplay.addEventListener('click', () => { if (bgv.paused) useVideo(); else { bgv.pause(); paintVPlay(); } });
+  if (vfile) vfile.addEventListener('change', () => { uploadVideo(vfile.files && vfile.files[0]); vfile.value = ''; });
+  addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
+  addEventListener('dragleave', () => document.body.classList.remove('dragging'));
+  addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('dragging'); uploadVideo(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]); });
+
+  document.querySelectorAll('#ui [data-src]').forEach(b => b.addEventListener('click', () => startSource(b.dataset.src)));
+  document.querySelectorAll('#ui [data-size]').forEach(b => b.addEventListener('click', () => {
+    S = Math.max(80, Math.min(420, S + (+b.dataset.size) * 24));
+    fit();
+  }));
+
+  // i comandi spariscono da soli (perfetti per OBS / registrazioni)
+  let hideTimer = null;
+  function poke() {
+    if (q.get('ui') === '0') { ui.style.display = 'none'; return; }
+    ui.classList.remove('hide');
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => ui.classList.add('hide'), 2600);
+  }
+  addEventListener('mousemove', poke);
+  poke();
+
+  const vid0 = q.get('video');
+  const src0 = q.get('src');
+  if (vid0) setVideo(vid0, 'Video sotto il logo: parte la musica del video.');
+  else if (src0 === 'demo') setMode('demo');
+  else if (src0 === 'mic' || src0 === 'sys' || src0 === 'video') startSource(src0);
+
+  // sfondo scuro solo per vedere l'anteprima in una finestra normale (bianco su bianco)
+  const bgBtn = document.getElementById('bgToggle');
+  function applyBg(on) {
+    document.body.classList.toggle('bgdark', !!on);
+    if (bgBtn) bgBtn.classList.toggle('on', !!on);
+  }
+  applyBg(q.get('bg') === 'dark');
+  if (bgBtn) bgBtn.addEventListener('click', () => applyBg(!document.body.classList.contains('bgdark')));
+
+  // se il browser ha sospeso l'audio, riprova al primo gesto dell'utente
+  addEventListener('pointerdown', () => {
+    if (actx && actx.state === 'suspended') actx.resume();
+    if (bgv.src && bgv.paused && mode === 'video') bgv.play().catch(() => {});
+  });
+})();
+</script>
+</body>
+</html>
